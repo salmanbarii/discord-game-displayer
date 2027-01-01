@@ -1,0 +1,22 @@
+[package]
+name = "discord-game-displayer"
+version = "0.1.0"
+edition = "2024"
+description = "Pick a game/app Discord can detect and show it as \"Playing\" on your Discord profile"
+
+[lib]
+name = "discord_game_displayer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "discord-game-displayer"
+path = "src/main.rs"
+
+[[bin]]
+name = "discord-game-displayer-gui"
+path = "src/bin/gui.rs"
+
+[dependencies]
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "system_fonts", "wayland", "x11"] }
