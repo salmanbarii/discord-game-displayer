@@ -1,29 +1,40 @@
-use discord_game_displayer::{Discord, Game, fetch_games};
+use discord_game_displayer::{Discord, Game, load_games};
 use std::error::Error;
 use std::io::{self, Write};
 
 const MAX_SHOWN: usize = 50;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!(
-            "Usage: discord-game-displayer [search]\n\n\
-             Lists games/apps that Discord can detect, lets you pick one, and shows it as\n\
-             \"Playing\" on your Discord profile.\n\n\
-             Arguments:\n  \
-             search   optional text to filter by name or alias\n\n\
-             Discord desktop must be running. Press Ctrl+C to stop displaying.\n\
-             For the graphical version, run discord-game-displayer-gui."
-        );
-        return Ok(());
+    let mut refresh = false;
+    let mut search = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--refresh" => refresh = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: discord-game-displayer [--refresh] [search]\n\n\
+                     Lists games/apps that Discord can detect, lets you pick one, and shows it as\n\
+                     \"Playing\" on your Discord profile.\n\n\
+                     The list is fetched from Discord on first run and cached locally; later runs\n\
+                     reuse the cached list.\n\n\
+                     Arguments:\n  \
+                     search     optional text to filter by name or alias\n  \
+                     --refresh  fetch the latest list from Discord instead of using the cache\n\n\
+                     Discord desktop must be running. Press Ctrl+C to stop displaying.\n\
+                     For the graphical version, run discord-game-displayer-gui."
+                );
+                return Ok(());
+            }
+            _ => search.push(arg),
+        }
     }
+    let has_query_arg = !search.is_empty();
 
-    eprintln!("Fetching games/apps from Discord...");
-    let games = fetch_games()?;
-    println!("Loaded {} games/apps from Discord.", games.len());
+    eprintln!("Loading games/apps...");
+    let games = load_games(refresh)?;
+    println!("Loaded {} games/apps.", games.len());
 
-    let mut query = args.join(" ");
+    let mut query = search.join(" ");
     let game = 'select: loop {
         if query.is_empty() {
             let Some(q) = prompt("Search games/apps (q to quit): ")? else {
@@ -43,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let matches: Vec<&Game> = games.iter().filter(|g| g.matches(&needle)).collect();
         if matches.is_empty() {
             println!("No games/apps match \"{query}\".");
-            if !args.is_empty() {
+            if has_query_arg {
                 return Err("no matching game/app".into());
             }
             query.clear();

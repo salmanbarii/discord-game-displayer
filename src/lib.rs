@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 use std::error::Error;
+use std::fs;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -37,6 +39,58 @@ pub fn fetch_games() -> Result<Vec<Game>, BoxError> {
         .into_reader()
         .read_to_string(&mut body)?;
     parse_games(&body)
+}
+
+/// Loads the games/apps list from the local cache. On first use, or when `refresh` is true,
+/// fetches a fresh list from Discord and saves it to the cache.
+pub fn load_games(refresh: bool) -> Result<Vec<Game>, BoxError> {
+    let Some(path) = cache_path() else {
+        return fetch_games();
+    };
+    if !refresh {
+        if let Some(games) = read_cache(&path) {
+            return Ok(games);
+        }
+    }
+    let games = fetch_games()?;
+    // Saving the cache is best effort: a read-only home dir should not break displaying games.
+    let _ = write_cache(&path, &games);
+    Ok(games)
+}
+
+fn cache_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library").join("Caches"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    base.filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("discord-game-displayer").join("games.json"))
+}
+
+fn read_cache(path: &Path) -> Option<Vec<Game>> {
+    let body = fs::read_to_string(path).ok()?;
+    let games = parse_games(&body).ok()?;
+    (!games.is_empty()).then_some(games)
+}
+
+fn write_cache(path: &Path, games: &[Game]) -> io::Result<()> {
+    let entries: Vec<Value> = games
+        .iter()
+        .map(|g| json!({"id": g.id, "name": g.name, "aliases": g.aliases}))
+        .collect();
+    let data = serde_json::to_vec(&entries).map_err(io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
 }
 
 pub fn parse_games(body: &str) -> Result<Vec<Game>, BoxError> {
@@ -288,6 +342,43 @@ mod tests {
         assert!(zelda.matches("legend"));
         assert!(!minecraft.matches("zelda"));
         assert!(parse_games("null").is_err());
+    }
+
+    #[test]
+    fn cache_round_trip_replace_and_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "discord-game-displayer-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("games.json");
+        fs::remove_dir_all(&dir).ok();
+
+        assert!(read_cache(&path).is_none());
+
+        let games = vec![
+            Game {
+                id: "2".into(),
+                name: "Zelda".into(),
+                aliases: vec!["Link".into()],
+            },
+            game("1", "Minecraft"),
+        ];
+        write_cache(&path, &games).unwrap();
+        assert_eq!(
+            read_cache(&path).unwrap(),
+            vec![game("1", "Minecraft"), games[0].clone()]
+        );
+
+        let updated = vec![game("3", "Hades")];
+        write_cache(&path, &updated).unwrap();
+        assert_eq!(read_cache(&path).unwrap(), updated);
+
+        fs::write(&path, "not json").unwrap();
+        assert!(read_cache(&path).is_none());
+        fs::write(&path, "[]").unwrap();
+        assert!(read_cache(&path).is_none());
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]

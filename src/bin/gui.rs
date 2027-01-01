@@ -1,4 +1,4 @@
-use discord_game_displayer::{Discord, Game, fetch_games};
+use discord_game_displayer::{Discord, Game, load_games};
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -41,14 +41,14 @@ impl DisplayerApp {
             discord: None,
             current: None,
         };
-        app.start_load(cc.egui_ctx.clone());
+        app.start_load(cc.egui_ctx.clone(), false);
         app
     }
 
-    fn start_load(&mut self, ctx: egui::Context) {
+    fn start_load(&mut self, ctx: egui::Context, refresh: bool) {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let result = fetch_games().map_err(|e| e.to_string());
+            let result = load_games(refresh).map_err(|e| e.to_string());
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -124,9 +124,21 @@ impl eframe::App for DisplayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_load();
 
+        let mut refresh_clicked = false;
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.heading("Discord Game Displayer");
+            ui.horizontal(|ui| {
+                ui.heading("Discord Game Displayer");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(self.loading.is_none(), egui::Button::new("Refresh"))
+                        .on_hover_text("Fetch the latest games/apps list from Discord")
+                        .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                });
+            });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label("Search:");
@@ -140,9 +152,13 @@ impl eframe::App for DisplayerApp {
                 }
             });
             ui.horizontal(|ui| {
-                if self.loading.is_some() && self.games.is_empty() {
+                if self.loading.is_some() {
                     ui.spinner();
-                    ui.label("Fetching games/apps from Discord...");
+                    if self.games.is_empty() {
+                        ui.label("Loading games/apps...");
+                    } else {
+                        ui.label("Refreshing games/apps...");
+                    }
                 } else if !self.games.is_empty() {
                     if self.search.trim().is_empty() {
                         ui.label(format!("All {} games/apps", self.games.len()));
@@ -210,7 +226,7 @@ impl eframe::App for DisplayerApp {
                     }
                 } else if self.loading.is_some() {
                     ui.centered_and_justified(|ui| {
-                        ui.label("Fetching games/apps from Discord...");
+                        ui.label("Loading games/apps...");
                     });
                 }
                 return;
@@ -241,8 +257,8 @@ impl eframe::App for DisplayerApp {
             self.selected = selected;
         });
 
-        if retry_clicked {
-            self.start_load(ui.ctx().clone());
+        if refresh_clicked || retry_clicked {
+            self.start_load(ui.ctx().clone(), true);
         }
         if stop_clicked {
             self.stop();

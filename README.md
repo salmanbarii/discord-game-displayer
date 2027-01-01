@@ -17,7 +17,8 @@ Releases are built and published by GitHub Actions from `v*` tags (see
 ## Requirements
 
 - The Discord desktop app must be running and logged in.
-- An internet connection (the games list is fetched live from Discord).
+- An internet connection on first run or when refreshing the list (afterwards the games list is
+  cached locally).
 - Rust 1.95+ to build.
 - For the GUI: a desktop with OpenGL and X11 or Wayland (Windows and macOS are supported by the
   same GUI framework, but are untested here).
@@ -41,7 +42,9 @@ Run the tests with `cargo test`.
 ./target/release/discord-game-displayer-gui
 ```
 
-- The games list loads in the background on startup (with a Retry button if the fetch fails).
+- The first launch fetches the games list from Discord and saves it to a local cache file, so
+  later launches load instantly without hitting the network.
+- **Refresh** fetches the latest list from Discord and updates the cache.
 - Type in the search box to filter all games/apps live by name or alias.
 - Click a game to select it, then press **Display as Playing** (or double-click it) to set your
   Discord status.
@@ -50,14 +53,15 @@ Run the tests with `cargo test`.
 ## CLI
 
 ```sh
-./target/release/discord-game-displayer            # interactive search
-./target/release/discord-game-displayer minecraft  # start with a search
+./target/release/discord-game-displayer                 # interactive search (uses cache)
+./target/release/discord-game-displayer minecraft       # start with a search
+./target/release/discord-game-displayer --refresh       # fetch the latest list from Discord first
 ```
 
 ```
 $ ./target/release/discord-game-displayer minecraft
-Fetching games/apps from Discord...
-Loaded 25978 games/apps from Discord.
+Loading games/apps...
+Loaded 25978 games/apps.
   1) Minecraft
   2) Minecraft Dungeons
   ...
@@ -72,12 +76,20 @@ Press Ctrl+C to stop.
   tool exits).
 - If a search has more than 50 matches, only the first 50 are shown; refine the search to narrow
   it down.
+- The list is cached on first run; later runs use the cache until you pass `--refresh`.
 - `-h` / `--help` prints usage.
 
 ## How it works
 
 1. Fetches `https://discord.com/api/v10/applications/detectable` — Discord's own list of
-   games/apps it can show as "Playing".
+   games/apps it can show as "Playing" — and caches it as compact JSON (`id`, `name`, `aliases`).
+   The cache lives at:
+   - Linux: `$XDG_CACHE_HOME/discord-game-displayer/games.json` (or `~/.cache/...`)
+   - macOS: `~/Library/Caches/discord-game-displayer/games.json`
+   - Windows: `%LOCALAPPDATA%\discord-game-displayer\games.json`
+
+   The cache is reused on every launch until you press **Refresh** / pass `--refresh`, or delete
+   the file. If the cache is missing or unreadable, the list is fetched again automatically.
 2. Connects to Discord's local IPC socket (`discord-ipc-*`; named pipes on Windows).
 3. Sends the RPC handshake using the selected app's ID, then `SET_ACTIVITY` with the app's name.
    Using the app's own ID is what makes Discord label the status with that game's name.
