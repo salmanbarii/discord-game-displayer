@@ -71,16 +71,17 @@ jobs:
           set -euo pipefail
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
-          dir="dist/discord-game-displayer-${TAG}-${{ matrix.target }}"
+          name="discord-game-displayer-${TAG}-${{ matrix.target }}"
+          dir="dist/$name"
           mkdir -p "$dir"
           cp "target/${{ matrix.target }}/release/discord-game-displayer${ext}" "$dir/"
           cp "target/${{ matrix.target }}/release/discord-game-displayer-gui${ext}" "$dir/"
           cp README.md "$dir/"
-          archive="${dir}.${{ matrix.archive }}"
+          archive="$name.${{ matrix.archive }}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a "$archive" "$dir"
+            (cd dist && 7z a "../$archive" "$name")
           else
-            tar -czf "$archive" "$dir"
+            tar -czf "$archive" -C dist "$name"
           fi
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
