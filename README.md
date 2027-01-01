@@ -5,6 +5,15 @@ lets you pick one, and displays it as **Playing <game/app>** on your Discord pro
 
 ![Discord Game Displayer GUI](screenshot.png)
 
+## Download
+
+Prebuilt archives for Linux (x86_64), Windows (x86_64), and macOS (Apple Silicon and Intel) are
+published on the [Releases page](https://github.com/salmanbarii/discord-game-displayer/releases).
+Each archive contains both the CLI and GUI binaries, plus this README.
+
+Releases are built and published by GitHub Actions from `v*` tags (see
+`.github/workflows/release.yml`).
+
 ## Requirements
 
 - The Discord desktop app must be running and logged in.
