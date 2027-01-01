@@ -1,10 +1,13 @@
-use discord_game_displayer::{Discord, Game, load_games};
+use discord_game_displayer::{Discord, Game, load_games, run_spoof_child};
 use std::error::Error;
 use std::io::{self, Write};
 
 const MAX_SHOWN: usize = 50;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if run_spoof_child() {
+        return Ok(());
+    }
     let mut refresh = false;
     let mut search = Vec::new();
     for arg in std::env::args().skip(1) {
@@ -13,8 +16,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "-h" | "--help" => {
                 println!(
                     "Usage: discord-game-displayer [--refresh] [search]\n\n\
-                     Lists games/apps that Discord can detect, lets you pick one, and shows it as\n\
-                     \"Playing\" on your Discord profile.\n\n\
+                     Lists games/apps that Discord can detect, lets you pick one, and displays it as\n\
+                     \"Playing\" on your Discord profile by starting a stand-in game process that\n\
+                     Discord detects as really running (so Quests count it too).\n\
+                     Games without a listed executable fall back to Rich Presence only.\n\n\
                      The list is fetched from Discord on first run and cached locally; later runs\n\
                      reuse the cached list.\n\n\
                      Arguments:\n  \
@@ -93,10 +98,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let mut discord = Discord::connect()?;
-    discord.set_activity(game)?;
-    println!("Now displaying \"{}\" as Playing on Discord.", game.name);
-    println!("Press Ctrl+C to stop.");
+    let mut discord = Discord::start(game)?;
+    if discord.is_real() {
+        println!(
+            "Now playing \"{}\" as a real detected game on Discord (Quests count it).",
+            game.name
+        );
+        println!("Discord should pick it up within a few seconds. Press Ctrl+C to stop.");
+    } else {
+        println!("Now displaying \"{}\" as Playing via Rich Presence only.", game.name);
+        println!("No executable is listed for this game, so Discord Quests will not count it.");
+        println!("Press Ctrl+C to stop.");
+    }
     discord.hold()
 }
 

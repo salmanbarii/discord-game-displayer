@@ -3,18 +3,27 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 #[cfg(unix)]
 use std::time::Duration;
 
 pub const DETECTABLE_URL: &str = "https://discord.com/api/v10/applications/detectable";
+const SPOOF_CHILD_ARG: &str = "--spoof-child";
 
 pub type BoxError = Box<dyn Error>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Executable {
+    pub name: String,
+    pub is_launcher: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Game {
     pub id: String,
     pub name: String,
     pub aliases: Vec<String>,
+    pub executables: Vec<Executable>,
 }
 
 impl Game {
@@ -26,6 +35,29 @@ impl Game {
                 .iter()
                 .any(|a| a.to_lowercase().contains(query_lowercase))
     }
+
+    fn executable_name(&self) -> Option<&str> {
+        self.executables
+            .iter()
+            .find(|e| {
+                !e.is_launcher
+                    && !e.name.starts_with('>')
+                    && safe_relative_path(&e.name).is_some()
+            })
+            .map(|e| e.name.as_str())
+    }
+}
+
+/// Returns true when this process was started as the hidden stand-in game process.
+pub fn run_spoof_child() -> bool {
+    if std::env::args().nth(1).as_deref() != Some(SPOOF_CHILD_ARG) {
+        return false;
+    }
+    // Exits when the parent closes stdin, including when the parent is killed.
+    let mut buf = [0u8; 64];
+    let mut stdin = io::stdin().lock();
+    while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
+    true
 }
 
 pub fn fetch_games() -> Result<Vec<Game>, BoxError> {
@@ -75,6 +107,10 @@ fn cache_path() -> Option<PathBuf> {
 
 fn read_cache(path: &Path) -> Option<Vec<Game>> {
     let body = fs::read_to_string(path).ok()?;
+    // Caches from before executables were stored cannot launch a detected game process.
+    if !body.contains("\"executables\"") {
+        return None;
+    }
     let games = parse_games(&body).ok()?;
     (!games.is_empty()).then_some(games)
 }
@@ -82,7 +118,19 @@ fn read_cache(path: &Path) -> Option<Vec<Game>> {
 fn write_cache(path: &Path, games: &[Game]) -> io::Result<()> {
     let entries: Vec<Value> = games
         .iter()
-        .map(|g| json!({"id": g.id, "name": g.name, "aliases": g.aliases}))
+        .map(|g| {
+            let executables: Vec<Value> = g
+                .executables
+                .iter()
+                .map(|e| json!({"name": e.name, "is_launcher": e.is_launcher}))
+                .collect();
+            json!({
+                "id": g.id,
+                "name": g.name,
+                "aliases": g.aliases,
+                "executables": executables,
+            })
+        })
         .collect();
     let data = serde_json::to_vec(&entries).map_err(io::Error::other)?;
     if let Some(parent) = path.parent() {
@@ -111,10 +159,25 @@ pub fn parse_games(body: &str) -> Result<Vec<Game>, BoxError> {
                     .collect()
             })
             .unwrap_or_default();
+        let executables = app["executables"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|e| {
+                        let name = e["name"].as_str()?;
+                        Some(Executable {
+                            name: name.to_owned(),
+                            is_launcher: e["is_launcher"].as_bool().unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         games.push(Game {
             id: id.to_owned(),
             name: name.to_owned(),
             aliases,
+            executables,
         });
     }
     games.sort_by_cached_key(|g| g.name.to_lowercase());
@@ -124,27 +187,131 @@ pub fn parse_games(body: &str) -> Result<Vec<Game>, BoxError> {
 pub trait Stream: Read + Write {}
 impl<T: Read + Write + ?Sized> Stream for T {}
 
-/// A live Discord RPC connection. Dropping it clears the displayed activity.
+/// A live displayed game. Either a stand-in game process that Discord detects for real,
+/// or a Rich Presence fallback for entries with no executable.
 pub struct Discord {
-    stream: Box<dyn Stream>,
+    stream: Option<Box<dyn Stream>>,
+    child: Option<Child>,
+    child_stdin: Option<ChildStdin>,
+    real: bool,
 }
 
 impl Discord {
-    pub fn connect() -> Result<Self, BoxError> {
+    /// Starts a stand-in game process named like the game's executable so the Discord client
+    /// detects it as actually playing (which also counts toward Quests). Falls back to Rich
+    /// Presence when Discord lists no executable for the game.
+    pub fn start(game: &Game) -> Result<Self, BoxError> {
+        if let Some(name) = game.executable_name() {
+            return spawn_spoof(game, name);
+        }
+        let mut stream = connect_ipc()?;
+        send_activity(&mut *stream, game)?;
         Ok(Self {
-            stream: connect_ipc()?,
+            stream: Some(stream),
+            child: None,
+            child_stdin: None,
+            real: false,
         })
     }
 
-    /// Performs the RPC handshake using the game's application id and sets it as Playing.
-    pub fn set_activity(&mut self, game: &Game) -> Result<(), BoxError> {
-        send_activity(&mut self.stream, game)
+    pub fn is_real(&self) -> bool {
+        self.real
     }
 
-    /// Blocks while answering Discord's pings until Discord closes the connection.
+    /// Blocks while the displayed game stays active, answering Discord's pings.
     pub fn hold(&mut self) -> Result<(), BoxError> {
-        hold_activity(&mut self.stream)
+        if let Some(child) = self.child.as_mut() {
+            let status = child.wait()?;
+            println!("Game process ended ({status}); activity cleared.");
+            return Ok(());
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            return hold_activity(&mut **stream);
+        }
+        Ok(())
     }
+}
+
+impl Drop for Discord {
+    fn drop(&mut self) {
+        // Closing stdin also tells the stand-in to exit if it outlives its parent.
+        self.child_stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn safe_relative_path(name: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for part in name.split(['/', '\\']) {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains(':')
+            || part.contains('\0')
+        {
+            return None;
+        }
+        path.push(part);
+    }
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+fn spoof_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library").join("Application Support"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local").join("share"))
+        });
+    base.filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("discord-game-displayer").join("games"))
+}
+
+fn spawn_spoof(game: &Game, name: &str) -> Result<Discord, BoxError> {
+    let rel = safe_relative_path(name).ok_or("game has an unsafe executable path")?;
+    let dir = spoof_dir().ok_or("could not find a data directory for the game process")?;
+    let dest = dir.join(&game.id).join(rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let source = std::env::current_exe()?;
+    let same_size = fs::metadata(&dest)
+        .ok()
+        .zip(fs::metadata(&source).ok())
+        .is_some_and(|(dest, source)| dest.len() == source.len());
+    if !same_size {
+        fs::copy(&source, &dest)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let mut child = Command::new(&dest)
+        .arg(SPOOF_CHILD_ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start game process {}: {e}", dest.display()))?;
+    let child_stdin = child.stdin.take();
+    Ok(Discord {
+        stream: None,
+        child: Some(child),
+        child_stdin,
+        real: true,
+    })
 }
 
 #[cfg(unix)]
@@ -305,6 +472,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             aliases: vec![],
+            executables: vec![],
         }
     }
 
@@ -327,7 +495,7 @@ mod tests {
     #[test]
     fn parse_sorts_and_filters() {
         let body = r#"[
-            {"id":"2","name":"Zelda","aliases":["The Legend of Zelda"]},
+            {"id":"2","name":"Zelda","aliases":["The Legend of Zelda"],"executables":[{"name":"zelda.exe","is_launcher":false}]},
             {"id":"1","name":"Minecraft","aliases":["Minecraft Launcher"]},
             {"name":"Missing Id"},
             {"id":"3"}
@@ -337,11 +505,52 @@ mod tests {
         assert_eq!(names, ["Minecraft", "Zelda"]);
         let minecraft = games.iter().find(|g| g.id == "1").unwrap();
         let zelda = games.iter().find(|g| g.id == "2").unwrap();
+        assert_eq!(
+            zelda.executables,
+            [Executable {
+                name: "zelda.exe".into(),
+                is_launcher: false
+            }]
+        );
+        assert_eq!(zelda.executable_name(), Some("zelda.exe"));
+        assert_eq!(minecraft.executable_name(), None);
         assert!(minecraft.matches("mine"));
         assert!(minecraft.matches("launcher"));
         assert!(zelda.matches("legend"));
         assert!(!minecraft.matches("zelda"));
         assert!(parse_games("null").is_err());
+    }
+
+    #[test]
+    fn executable_choice_skips_launchers_and_unsafe_paths() {
+        let mut g = game("1", "Test");
+        g.executables = vec![
+            Executable {
+                name: ">java".into(),
+                is_launcher: false,
+            },
+            Executable {
+                name: "launcher.exe".into(),
+                is_launcher: true,
+            },
+            Executable {
+                name: "../evil.exe".into(),
+                is_launcher: false,
+            },
+            Executable {
+                name: "sub/test.exe".into(),
+                is_launcher: false,
+            },
+        ];
+        assert_eq!(g.executable_name(), Some("sub/test.exe"));
+        assert_eq!(
+            safe_relative_path("sub/test.exe"),
+            Some(PathBuf::from("sub").join("test.exe"))
+        );
+        assert!(safe_relative_path("").is_none());
+        assert!(safe_relative_path("/abs.exe").is_none());
+        assert!(safe_relative_path("a/../b.exe").is_none());
+        assert!(safe_relative_path("C:test.exe").is_none());
     }
 
     #[test]
@@ -355,14 +564,16 @@ mod tests {
 
         assert!(read_cache(&path).is_none());
 
-        let games = vec![
-            Game {
-                id: "2".into(),
-                name: "Zelda".into(),
-                aliases: vec!["Link".into()],
-            },
-            game("1", "Minecraft"),
-        ];
+        let zelda = Game {
+            id: "2".into(),
+            name: "Zelda".into(),
+            aliases: vec!["Link".into()],
+            executables: vec![Executable {
+                name: "zelda.exe".into(),
+                is_launcher: false,
+            }],
+        };
+        let games = vec![zelda, game("1", "Minecraft")];
         write_cache(&path, &games).unwrap();
         assert_eq!(
             read_cache(&path).unwrap(),
@@ -373,6 +584,9 @@ mod tests {
         write_cache(&path, &updated).unwrap();
         assert_eq!(read_cache(&path).unwrap(), updated);
 
+        // Old caches without executables are refetched.
+        fs::write(&path, r#"[{"id":"1","name":"Minecraft","aliases":[]}]"#).unwrap();
+        assert!(read_cache(&path).is_none());
         fs::write(&path, "not json").unwrap();
         assert!(read_cache(&path).is_none());
         fs::write(&path, "[]").unwrap();

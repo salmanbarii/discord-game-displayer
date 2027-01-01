@@ -1,9 +1,12 @@
-use discord_game_displayer::{Discord, Game, load_games};
+use discord_game_displayer::{Discord, Game, load_games, run_spoof_child};
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 fn main() -> eframe::Result {
+    if run_spoof_child() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([720.0, 560.0])
@@ -101,10 +104,7 @@ impl DisplayerApp {
         self.discord = None;
         self.current = None;
         self.error = None;
-        match Discord::connect().and_then(|mut d| {
-            d.set_activity(&game)?;
-            Ok(d)
-        }) {
+        match Discord::start(&game) {
             Ok(d) => {
                 self.discord = Some(d);
                 self.current = Some(game);
@@ -189,6 +189,9 @@ impl eframe::App for DisplayerApp {
                 if let Some(g) = &self.current {
                     ui.label("Now playing:");
                     ui.strong(&g.name);
+                    if self.discord.as_ref().is_some_and(|d| !d.is_real()) {
+                        ui.label("(Rich Presence only - no listed executable)");
+                    }
                 } else {
                     ui.label("Not displaying anything.");
                 }
